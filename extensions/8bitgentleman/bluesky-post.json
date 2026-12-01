@@ -1,0 +1,11 @@
+{
+    "name": "Post to Bluesky",
+    "short_description": "Create Bluesky posts and threads from your Roam Research Graph",
+    "author": "Matt Vogel",
+    "tags": ["bluesky"],
+    "source_url": "https://github.com/8bitgentleman/roam-depot-bluesky-post",
+    "source_repo": "https://github.com/8bitgentleman/roam-depot-bluesky-post.git",
+    "source_commit": "1ca4b71298546b18375b93f94c20246cc075e1e5",
+    "stripe_account": "acct_1LJFEYQmxalymEZL"
+
+}

@@ -7,7 +7,8 @@
     [clojure.string :as str]
     [community-extensions.core :as core])
   (:import
-    [java.io File FileInputStream]
+    [java.io ByteArrayInputStream File FileInputStream]
+    [java.nio.charset StandardCharsets]
     [java.nio.file Files Path]
     [com.google.firebase.auth FirebaseAuth]
     [com.google.auth.oauth2 GoogleCredentials]
@@ -68,7 +69,9 @@
   (vec
     (for [file files
           :when (.exists file)
-          :let [name      (.getName file)
+          :let [_         (when (Files/isSymbolicLink (.toPath file))
+                            (throw (ex-info (str "Refusing to read symlink: " file) {:file file})))
+                name      (.getName file)
                 [_ ext]   (re-matches #".*\.(\w+)" name)
                 o         (str parent "/" version-id "/" name)
                 id        (BlobId/of "firescript-577a2.appspot.com" o)
@@ -89,6 +92,15 @@
         (.create storage info bytes (make-array Storage$BlobTargetOption 0))
         name))))
 
+(defn read-build-info
+  "Reads checkout/<ext-id>/build-info.json written by the build step.
+   Returns nil if missing (older builds), which publish treats as a code change."
+  [dir]
+  (let [file (io/file dir "build-info.json")]
+    (when (and (.exists file)
+               (not (Files/isSymbolicLink (.toPath file))))
+      (json/parse-string (slurp file)))))
+
 (defn publish
   "Uploads files to:
 
@@ -97,7 +109,11 @@
    and metadata to:
 
      extensions/<ext-id>
-     extensions_versions/<ext-id>+<version>"
+     extensions_versions/<ext-id>+<version>
+
+   `updated` advances on every publish. `code_updated` only advances when the
+   build step determined that extension code changed (as opposed to docs or
+   metadata only), so that README-only updates do not reset it."
   [db storage ext-id data]
   (let [version    (->> (ref-find (ref db "extension_versions") "extension" ext-id)
                      (vals)
@@ -115,16 +131,34 @@
         _          (when (empty? files)
                      (throw (ex-info (str "No files found for extension " ext-id) {})))
         now        (core/timestamp)
+        prev       (when (pos? version)
+                     (ref-get (ref db "extensions" ext-id)))
+        build-info (read-build-info dir)
+        ;; Only trust a "code unchanged" verdict if the build compared the
+        ;; commit that is actually published against the one we are publishing.
+        ;; Otherwise (e.g. a previous publish failed) count it as a change.
+        baseline-ok?  (and (some? prev)
+                           (= (get build-info "old_commit") (get prev "source_commit"))
+                           (= (get build-info "new_commit") (get data "source_commit")))
+        code-changed? (or (get build-info "code_changed" true)
+                          (not baseline-ok?))
+        code-updated  (if code-changed?
+                        now
+                        (or (get prev "code_updated")
+                            (get prev "updated")
+                            now))
+        _          (println (str "[ code ] " (if code-changed? "changed" "unchanged") ", code_updated = " code-updated))
         data'      (assoc data
-                     "extension" ext-id
-                     "version"   version'
-                     "files"     files
-                     "updated"   now)
+                     "extension"    ext-id
+                     "version"      version'
+                     "files"        files
+                     "updated"      now
+                     "code_updated" code-updated)
         data''     (assoc data' "created"
                      (if (= 0 version)
                        now
-                       (ref-get (ref db "extensions" ext-id "created"))))]
-    (ref-set! (ref db "extension_versions" version-id) data')
+                       (get prev "created")))]
+    (ref-set! (ref db "extension_versions" version-id) (assoc data' "code_changed" code-changed?))
     (ref-set! (ref db "extensions" ext-id) data'')))
 
 (defn publish-pr
@@ -156,35 +190,46 @@
 (defn unpublish [db ext-id]
   (ref-remove! (ref db "extensions" ext-id)))
 
+(defn credentials-from-env-or-file
+  "Load Firebase credentials from FIREBASE_SERVICE_KEY env var (preferred)
+   or fall back to --key file path. Using env var avoids writing secrets to disk."
+  [args-map]
+  (if-some [json (System/getenv "FIREBASE_SERVICE_KEY")]
+    (GoogleCredentials/fromStream
+      (ByteArrayInputStream. (.getBytes json StandardCharsets/UTF_8)))
+    (when-some [key-path (get args-map "--key")]
+      (GoogleCredentials/fromStream (io/input-stream key-path)))))
+
 (defn -main [& args]
-  (when (or (empty? args) (odd? (count args)))
-    (println "Usage:")
-    (println)
-    (println "  clojure -M -m community-extensions.publish --key <path-to-key> ([--pr <pr>] | [--from <sha>] [--to <sha>])")
-    (System/exit 1))
-  
   (let [args-map    (apply array-map args)
-        credentials (GoogleCredentials/fromStream (io/input-stream (get args-map "--key")))
-        opts        (-> (FirebaseOptions/builder)
-                      (.setCredentials credentials)
-                      (.setDatabaseUrl (str "https://firescript-577a2.firebaseio.com/"))
-                      (.build))
-        app         (FirebaseApp/initializeApp opts)
-        db          (FirebaseDatabase/getInstance)
-        storage     (-> (StorageOptions/newBuilder)
-                      (.setCredentials credentials)
-                      (.build)
-                      (.getService))]
-    (if-some [pr (get args-map "--pr")]
-      (doseq [[mode ext-id data] (core/diff args-map)]
-        (case mode
-          "A" (publish-pr db storage ext-id pr data)
-          "M" (publish-pr db storage ext-id pr data)
-          nil))
-      (doseq [[mode ext-id data] (core/diff args-map)]
-        (case mode
-          "A" (publish db storage ext-id data)
-          "M" (publish db storage ext-id data)
-          "D" (unpublish db ext-id)
-          nil)))
-    (shutdown-agents)))
+        credentials (credentials-from-env-or-file args-map)]
+    (when (nil? credentials)
+      (println "Usage:")
+      (println)
+      (println "  Either set FIREBASE_SERVICE_KEY env var, or pass --key <path-to-key>")
+      (println)
+      (println "  clojure -M -m community-extensions.publish [--key <path-to-key>] ([--pr <pr>] | [--from <sha>] [--to <sha>])")
+      (System/exit 1))
+    (let [opts    (-> (FirebaseOptions/builder)
+                    (.setCredentials credentials)
+                    (.setDatabaseUrl "https://firescript-577a2.firebaseio.com/")
+                    (.build))
+          _app    (FirebaseApp/initializeApp opts)
+          db      (FirebaseDatabase/getInstance)
+          storage (-> (StorageOptions/newBuilder)
+                    (.setCredentials credentials)
+                    (.build)
+                    (.getService))]
+      (if-some [pr (get args-map "--pr")]
+        (doseq [[mode ext-id data] (core/diff args-map)]
+          (case mode
+            "A" (publish-pr db storage ext-id pr data)
+            "M" (publish-pr db storage ext-id pr data)
+            nil))
+        (doseq [[mode ext-id data] (core/diff args-map)]
+          (case mode
+            "A" (publish db storage ext-id data)
+            "M" (publish db storage ext-id data)
+            "D" (unpublish db ext-id)
+            nil)))
+      (shutdown-agents))))

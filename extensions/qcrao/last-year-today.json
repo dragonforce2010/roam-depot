@@ -1,0 +1,10 @@
+{
+  "name": "Last Year Today",
+  "short_description": "A Roam Research extension that allows you to view the last year's pages in the sidebar.",
+  "author": "qcrao",
+  "tags": ["productivity", "memorization", "history"],
+  "source_url": "https://github.com/qcrao/last-year-today",
+  "source_repo": "https://github.com/qcrao/last-year-today.git",
+  "source_commit": "3fb16d3e5d84a2c28afb2d998e7e5e4dd7456558",
+  "stripe_account": "acct_1PJTCpQd6q6JNEre"
+}
